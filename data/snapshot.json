@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-09T07:42:27Z",
+  "generatedAt": "2026-12-12T00:55:06Z",
   "sourcePeriods": {
     "fuelPlanPrices": "2026-12-02",
     "fuelPlanStocks": "2026-12-01",
@@ -7,6 +7,9 @@
     "fuelPlanRetailAvailability": "2026-12-04",
     "msoWeekly": "2026-12-01",
     "apsMonthly": "2026-09-01"
+  },
+  "sourceStatus": {
+    "apsMonthly": "retained_index_unavailable"
   },
   "sourceUrls": {
     "fuelPlan": "https://fuelplan.gov.au/fuel-statistics",
