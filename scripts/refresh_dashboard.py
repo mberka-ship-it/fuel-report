@@ -375,6 +375,7 @@ def fetch_aps_index_with_diagnostics(path: Path) -> str:
     path.unlink(missing_ok=True)
     result = subprocess.run([
         "curl", "--silent", "--show-error", "--fail", "--location",
+        "--http1.1",  # APS HTTP/2 stream failed before delivering a response.
         "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
         "--retry", "2", "--retry-all-errors", "--connect-timeout", "15",
         "--max-time", "90", "--user-agent", "SEQ-fuel-security-monitor/2.0",
