@@ -44,15 +44,31 @@ jobs:
           curl --fail --location --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 \
             --user-agent "SEQ-fuel-security-monitor/2.0" \
             "https://fuelplan.gov.au/fuel-statistics" --output "$fixture_dir/fuelplan.html"
-          aps_url=$(python -c 'import sys; from pathlib import Path; from scripts.refresh_dashboard import fetch_aps_index_with_diagnostics; print(fetch_aps_index_with_diagnostics(Path(sys.argv[1])))' "$fixture_dir/aps.html")
           wget --quiet --tries=3 --timeout=90 \
             --user-agent="SEQ-fuel-security-monitor/2.0" \
             --output-document="$fixture_dir/mso.xlsx" \
             "https://www.dcceew.gov.au/sites/default/files/documents/mso-weekly-snapshot-timeseries.xlsx"
-          wget --quiet --tries=3 --timeout=120 \
-            --user-agent="SEQ-fuel-security-monitor/2.0" \
-            --output-document="$fixture_dir/aps.xlsx" \
-            "$aps_url"
+          rm -f "$fixture_dir/aps-index-unavailable"
+          if aps_url=$(python - "$fixture_dir/aps.html" <<'PY'
+          import sys
+          from pathlib import Path
+          from scripts.refresh_dashboard import ApsIndexUnavailable, fetch_aps_index_with_diagnostics
+
+          try:
+              print(fetch_aps_index_with_diagnostics(Path(sys.argv[1])))
+          except ApsIndexUnavailable:
+              sys.exit(75)
+          PY
+          ); then
+            wget --quiet --tries=3 --timeout=120 \
+              --user-agent="SEQ-fuel-security-monitor/2.0" \
+              --output-document="$fixture_dir/aps.xlsx" \
+              "$aps_url"
+          else
+            status=$?
+            [[ "$status" -eq 75 ]] || exit "$status"
+            touch "$fixture_dir/aps-index-unavailable"
+          fi
           echo "FUEL_REFRESH_FIXTURE_DIR=$fixture_dir" >> "$GITHUB_ENV"
 
       - name: Refresh official sources and dashboard payload

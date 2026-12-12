@@ -62,6 +62,13 @@ def main() -> None:
         if parsed > date.today():
             raise SystemExit(f"future source date for {name}: {value}")
 
+    aps_status = public["sourceStatus"]["apsMonthly"]
+    if aps_status not in {"verified", "retained_index_unavailable"}:
+        raise SystemExit("invalid APS source status")
+    status_body = next(block["body"] for block in artifact["manifest"]["blocks"] if block["id"] == "status_note")
+    if ("Monthly petroleum data retained:" in status_body) != (aps_status == "retained_index_unavailable"):
+        raise SystemExit("displayed APS freshness warning disagrees with public snapshot")
+
     latest_mso = {row["fuel"] for row in datasets["mso_latest"]}
     if latest_mso != {"Petrol", "Diesel", "Jet fuel"}:
         raise SystemExit(f"unexpected MSO fuels: {sorted(latest_mso)}")

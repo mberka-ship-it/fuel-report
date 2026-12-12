@@ -370,6 +370,10 @@ def aps_index_diagnostic(page: bytes, status: str, effective_url: str, content_t
     }
 
 
+class ApsIndexUnavailable(RuntimeError):
+    """Official APS index fetch did not return a usable HTTP response."""
+
+
 def fetch_aps_index_with_diagnostics(path: Path) -> str:
     """Download to workflow scratch; only return an APS URL after verification."""
     path.unlink(missing_ok=True)
@@ -378,7 +382,7 @@ def fetch_aps_index_with_diagnostics(path: Path) -> str:
         "--http1.1",  # APS HTTP/2 stream failed before delivering a response.
         "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
         "--retry", "2", "--retry-all-errors", "--connect-timeout", "15",
-        "--max-time", "90", "--user-agent", "SEQ-fuel-security-monitor/2.0",
+        "--max-time", "25", "--retry-max-time", "55", "--user-agent", "SEQ-fuel-security-monitor/2.0",
         "--output", str(path), "--write-out", "%{http_code}\n%{url_effective}\n%{content_type}\n",
         APS_PAGE_URL,
     ], check=False, capture_output=True, text=True)
@@ -388,7 +392,7 @@ def fetch_aps_index_with_diagnostics(path: Path) -> str:
     diag = aps_index_diagnostic(page, status, actual_url, mime)
     print("APS index response: " + json.dumps(diag), file=sys.stderr)
     if result.returncode != 0:
-        raise RuntimeError(f"APS index download failed (curl exit {result.returncode})")
+        raise ApsIndexUnavailable(f"APS index download failed (curl exit {result.returncode})")
     if not (diag["http_status"] == 200 and diag["expected_path"]
             and diag["content_type"] != "(unexpected)" and diag["expected_marker"]):
         raise ValueError("APS index download was not the expected official HTML index")
@@ -531,6 +535,8 @@ def update_artifact(
     import_origins: list[dict[str, Any]],
     aps_date: date,
     aps_url: str,
+    *,
+    aps_retained: bool = False,
 ) -> dict[str, Any]:
     generated = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     today = datetime.now(timezone.utc).date()
@@ -629,9 +635,16 @@ def update_artifact(
     aps_manifest_source.update({"label": f"Australian Petroleum Statistics — {month_label(aps_date)}", "path": aps_url, "href": aps_url})
 
     blocks = manifest["blocks"]
+    aps_caveat = (
+        f"**Monthly petroleum data retained:** the official workbook index could not be checked. "
+        f"The last verified APS figures cover **{month_label(aps_date)}**. "
+        if aps_retained else ""
+    )
+    checked = "Fuel Plan and weekly stocks were checked" if aps_retained else "Official data were checked"
+    aps_release = "last verified" if aps_retained else "latest published"
     find_by_id(blocks, "status_note")["body"] = (
         "## Current assessment\n\n"
-        f"**Official data were checked on {date_label(today)}.** [Fuel Plan]({FUEL_PLAN_URL}) reports Plan level {latest_summary['plan_level']}, "
+        f"**{checked} on {date_label(today)}.** {aps_caveat}[Fuel Plan]({FUEL_PLAN_URL}) reports Plan level {latest_summary['plan_level']}, "
         f"Brisbane petrol at A${latest_summary['brisbane_petrol']:.2f}/L and diesel at A${latest_summary['brisbane_diesel']:.2f}/L. "
         f"The clean-product pipeline represents {current_clean['days']} consumption-equivalent days. "
         "These quantitative indicators refresh automatically; geopolitical interpretation remains a reviewed snapshot and is dated below."
@@ -644,7 +657,7 @@ def update_artifact(
     find_by_id(blocks, "market_heading")["body"] = (
         "## Market pressure and import exposure\n\n"
         f"Current weekly retail and benchmark prices come from [Fuel Plan]({FUEL_PLAN_URL}). "
-        f"Country-of-origin and Queensland demand figures come from the latest published [Australian Petroleum Statistics]({aps_url}), covering **{month_label(aps_date)}**. "
+        f"Country-of-origin and Queensland demand figures come from the {aps_release} [Australian Petroleum Statistics]({aps_url}), covering **{month_label(aps_date)}**. "
         "Monthly dates are plotted at the first of the month for charting only; each point represents the whole month."
     )
     find_by_id(blocks, "limitations")["body"] = (
@@ -693,36 +706,73 @@ def update_artifact(
             "msoWeekly": mso_date.isoformat(),
             "apsMonthly": aps_date.isoformat(),
         },
+        "sourceStatus": {"apsMonthly": "retained_index_unavailable" if aps_retained else "verified"},
         "sourceUrls": {"fuelPlan": FUEL_PLAN_URL, "mso": MSO_XLSX_URL, "aps": aps_url},
         "datasets": datasets,
     }
 
 
+def retained_aps(previous: dict[str, Any], artifact: dict[str, Any]) -> tuple:
+    """Return only the already-validated APS rows, matching both published payloads."""
+    aps_date = date.fromisoformat(previous["sourcePeriods"]["apsMonthly"])
+    aps_url = previous["sourceUrls"]["aps"]
+    official = urlsplit(aps_url)
+    if (
+        aps_date.day != 1 or aps_date > date.today() or official.scheme != "https"
+        or official.netloc != "www.energy.gov.au" or not official.path.startswith("/sites/default/files/")
+        or not official.path.lower().endswith(".xlsx")
+    ):
+        raise ValueError("Prior APS source period or workbook address is invalid")
+    rows = []
+    for key in ("qld_demand_index", "qld_demand_summary", "import_origins"):
+        dataset = previous["datasets"][key]
+        if not isinstance(dataset, list) or not dataset or dataset != artifact["snapshot"]["datasets"][key]:
+            raise ValueError(f"Prior APS dataset is missing or inconsistent: {key}")
+        rows.append(dataset)
+    return (*rows, aps_date, aps_url)
+
+
+def verify_source_periods(previous: dict[str, Any], current: dict[str, Any]) -> None:
+    for name, value in previous["sourcePeriods"].items():
+        if date.fromisoformat(current["sourcePeriods"][name]) < date.fromisoformat(value):
+            raise ValueError(f"Refusing to replace newer data for {name}")
+
+
 def main() -> int:
+    document = INDEX_PATH.read_text(encoding="utf-8")
+    artifact, payload_match = decode_artifact(document)
+    previous = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
     fixture_dir_value = os.environ.get("FUEL_REFRESH_FIXTURE_DIR")
+    aps_retained = False
     if fixture_dir_value:
         fixture_dir = Path(fixture_dir_value)
         fuel_content = (fixture_dir / "fuelplan.html").read_bytes()
-        aps_page = (fixture_dir / "aps.html").read_bytes()
-        aps_url, advertised_aps_date = latest_aps_link(aps_page)
         mso_content = (fixture_dir / "mso.xlsx").read_bytes()
-        aps_content = (fixture_dir / "aps.xlsx").read_bytes()
+        aps_retained = (fixture_dir / "aps-index-unavailable").is_file()
+        if not aps_retained:
+            aps_url, advertised_aps_date = latest_aps_link((fixture_dir / "aps.html").read_bytes())
+            aps_content = (fixture_dir / "aps.xlsx").read_bytes()
     else:
         fuel_content = fetch(FUEL_PLAN_URL)
-        aps_page = fetch(APS_PAGE_URL)
-        aps_url, advertised_aps_date = latest_aps_link(aps_page)
         mso_content = fetch(MSO_XLSX_URL)
+        aps_url, advertised_aps_date = latest_aps_link(fetch(APS_PAGE_URL))
         aps_content = fetch(aps_url)
 
     fuel = parse_fuel_plan(fuel_content)
     mso_trend, mso_latest, mso_date = parse_mso(mso_content)
-    demand_index, demand_summary, import_origins, aps_date = parse_aps(aps_content)
-    if aps_date != advertised_aps_date:
-        raise ValueError(f"APS page advertises {advertised_aps_date}, but workbook ends at {aps_date}")
+    if aps_retained:
+        demand_index, demand_summary, import_origins, aps_date, aps_url = retained_aps(previous, artifact)
+        print(f"APS index unavailable; retaining verified APS rows for {aps_date}")
+    else:
+        demand_index, demand_summary, import_origins, aps_date = parse_aps(aps_content)
+        if aps_date != advertised_aps_date:
+            raise ValueError(f"APS page advertises {advertised_aps_date}, but workbook ends at {aps_date}")
 
-    document = INDEX_PATH.read_text(encoding="utf-8")
-    artifact, payload_match = decode_artifact(document)
-    public_snapshot = update_artifact(artifact, fuel, mso_trend, mso_latest, mso_date, demand_index, demand_summary, import_origins, aps_date, aps_url)
+    public_snapshot = update_artifact(
+        artifact, fuel, mso_trend, mso_latest, mso_date, demand_index, demand_summary,
+        import_origins, aps_date, aps_url, aps_retained=aps_retained,
+    )
+    verify_source_periods(previous, public_snapshot)
 
     encoded = encode_artifact(artifact)
     document = document[:payload_match.start(2)] + "\n" + encoded + "\n" + document[payload_match.end(2):]
