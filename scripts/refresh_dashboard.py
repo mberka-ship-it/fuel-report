@@ -23,7 +23,7 @@ from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, unquote
+from urllib.parse import urljoin, unquote, urlsplit
 
 from openpyxl import load_workbook
 
@@ -322,7 +322,7 @@ def parse_mso(content: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]
     return trend, latest, latest_date
 
 
-def latest_aps_link(page: bytes) -> tuple[str, date]:
+def aps_link_candidates(page: bytes) -> list[tuple[date, str]]:
     document = page.decode("utf-8", errors="replace")
     candidates: list[tuple[date, str]] = []
     for href in re.findall(r'href=["\']([^"\']+\.xlsx(?:\?[^"\']*)?)["\']', document, re.IGNORECASE):
@@ -332,10 +332,66 @@ def latest_aps_link(page: bytes) -> tuple[str, date]:
             continue
         month = MONTHS_LOWER[match.group(1)]
         candidates.append((date(int(match.group(2)), month, 1), urljoin(APS_PAGE_URL, html.unescape(href))))
+    return candidates
+
+
+def latest_aps_link(page: bytes) -> tuple[str, date]:
+    candidates = aps_link_candidates(page)
     if not candidates:
         raise ValueError("Could not find an APS monthly data extract link")
     latest_date, link = max(candidates, key=lambda item: item[0])
     return link, latest_date
+
+
+def aps_index_diagnostic(page: bytes, status: str, effective_url: str, content_type: str) -> dict[str, Any]:
+    """Classify the APS fetch without logging response content or URL query/credentials."""
+    expected = urlsplit(APS_PAGE_URL)
+    try:
+        actual = urlsplit(effective_url)
+        approved = (actual.scheme == "https" and actual.hostname == expected.hostname
+                    and actual.username is None and actual.password is None)
+        expected_path = approved and actual.path.rstrip("/") == expected.path.rstrip("/")
+    except ValueError:
+        approved = expected_path = False
+    status_code = int(status) if re.fullmatch(r"[0-9]{3}", status) else 0
+    mime = content_type.split(";", 1)[0].strip().lower()
+    html_mime = mime in {"text/html", "application/xhtml+xml"}
+    marker = "australian petroleum statistics" in html_text(page).lower()
+    return {
+        "http_status": status_code,
+        "final_host": expected.hostname if approved else "(unexpected)",
+        "final_path": expected.path if expected_path else "(unexpected)",
+        "content_type": mime if html_mime else "(unexpected)",
+        "bytes": len(page),
+        "expected_marker": marker,
+        "workbook_candidate_count": len(aps_link_candidates(page)),
+        "approved_origin": approved,
+        "expected_path": expected_path,
+    }
+
+
+def fetch_aps_index_with_diagnostics(path: Path) -> str:
+    """Download to workflow scratch; only return an APS URL after verification."""
+    path.unlink(missing_ok=True)
+    result = subprocess.run([
+        "curl", "--silent", "--show-error", "--fail", "--location",
+        "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
+        "--retry", "2", "--retry-all-errors", "--connect-timeout", "15",
+        "--max-time", "90", "--user-agent", "SEQ-fuel-security-monitor/2.0",
+        "--output", str(path), "--write-out", "%{http_code}\n%{url_effective}\n%{content_type}\n",
+        APS_PAGE_URL,
+    ], check=False, capture_output=True, text=True)
+    observed = result.stdout.splitlines()
+    status, actual_url, mime = (observed + ["", "", ""])[:3]
+    page = path.read_bytes() if path.is_file() else b""
+    diag = aps_index_diagnostic(page, status, actual_url, mime)
+    print("APS index response: " + json.dumps(diag), file=sys.stderr)
+    if result.returncode != 0:
+        raise RuntimeError(f"APS index download failed (curl exit {result.returncode})")
+    if not (diag["http_status"] == 200 and diag["expected_path"]
+            and diag["content_type"] != "(unexpected)" and diag["expected_marker"]):
+        raise ValueError("APS index download was not the expected official HTML index")
+    return latest_aps_link(page)[0]
 
 
 def parse_aps(content: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], date]:
