@@ -5,6 +5,12 @@ on:
     - cron: "17 9 * * *"
       timezone: "Australia/Brisbane"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/refresh-data.yml'
+      - 'scripts/refresh_dashboard.py'
+      - 'scripts/validate_dashboard.py'
 
 permissions:
   contents: write
