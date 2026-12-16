@@ -326,12 +326,24 @@ def aps_link_candidates(page: bytes) -> list[tuple[date, str]]:
     document = page.decode("utf-8", errors="replace")
     candidates: list[tuple[date, str]] = []
     for href in re.findall(r'href=["\']([^"\']+\.xlsx(?:\?[^"\']*)?)["\']', document, re.IGNORECASE):
-        decoded = unquote(href).lower().replace("-", "_")
-        match = re.search(r"data[_ ]extract[_ ]([a-z]+)[_ ](20\d{2})", decoded)
-        if not match or match.group(1) not in MONTHS_LOWER:
+        link = urljoin(APS_PAGE_URL, html.unescape(href))
+        basename = unquote(urlsplit(link).path.rsplit("/", 1)[-1]).lower().replace("-", "_")
+        match = re.search(r"data[_ ]extract[_ ]([a-z]+)[_ ](20\d{2}|\d{2})\.xlsx$", basename)
+        if not match:
             continue
-        month = MONTHS_LOWER[match.group(1)]
-        candidates.append((date(int(match.group(2)), month, 1), urljoin(APS_PAGE_URL, html.unescape(href))))
+        month_name, year = match.groups()
+        month = MONTHS_LOWER.get(month_name)
+        if month is None:
+            month = next((n for name, n in MONTHS_LOWER.items() if name[:3] == month_name), None)
+        if month is None:
+            continue
+        # Resolve a short year only against the year of the official annual index.
+        index_year = urlsplit(APS_PAGE_URL).path.rsplit("-", 1)[-1]
+        if len(year) == 2:
+            if not re.fullmatch(r"20\d{2}", index_year) or year != index_year[-2:]:
+                continue
+            year = index_year
+        candidates.append((date(int(year), month, 1), link))
     return candidates
 
 
